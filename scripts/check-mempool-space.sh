@@ -14,11 +14,18 @@
 # Lines starting with # and empty lines are ignored. An entry names one line
 # of one file, never a directory, a glob or a pattern, so a new hit always
 # fails, even in a file that already has entries. Line numbers are not part of
-# an entry: an edit elsewhere in the file does not move it.
+# an entry: an edit elsewhere in the file does not move it. One entry covers
+# every identical line of its file. The workflow that runs this script names
+# the host in other words, so it does not match itself.
 #
-# The script also fails when an entry no longer matches any hit (stale entry)
-# and when a line carries the host Leather's enterprise instance runs on,
-# which no allowlist entry can permit.
+# The script also fails when an entry no longer matches any hit (stale entry).
+#
+# The host Leather's enterprise instance runs on is never permitted by the
+# allowlist above. A line naming it passes only through a separate file,
+# scripts/mempool-space-enterprise-allowlist.txt, same format, whose reason
+# starts with "shield:" (a test route shield that keeps a wallet extension's
+# own vendor calls away from that host) or "deny list:" (a check that fails
+# anything naming it). Every other line naming it fails.
 #
 # Usage: scripts/check-mempool-space.sh [repo-root]   (default: this repo)
 #        scripts/check-mempool-space.sh --self-test
@@ -28,6 +35,7 @@ set -euo pipefail
 
 SELF_NAME="check-mempool-space.sh"
 ALLOW_REL="scripts/mempool-space-allowlist.txt"
+ENT_REL="scripts/mempool-space-enterprise-allowlist.txt"
 # Assembled from parts so this script does not match itself.
 HOST_RE='mempool[.]space'
 ENTERPRISE="leather.""mempool.space"
@@ -46,7 +54,7 @@ check() {
 
   set +e
   hits="$(git -C "$root" grep -n -I -i -E -e "$HOST_RE" -- . \
-    ":(exclude)scripts/$SELF_NAME" ":(exclude)$ALLOW_REL" 2>&1)"
+    ":(exclude)scripts/$SELF_NAME" ":(exclude)$ALLOW_REL" ":(exclude)$ENT_REL" 2>&1)"
   rc=$?
   set -e
   if [ "$rc" -gt 1 ]; then
@@ -54,10 +62,14 @@ check() {
     return 2
   fi
 
-  # Allowlist into two parallel arrays: key "path|line" and a used flag.
-  local -a keys=() used=()
-  if [ -f "$allow" ]; then
-    local entry path line reason n=0
+  # Both allowlists into parallel arrays: key "path|line", kind (0 normal,
+  # 1 enterprise), source file, used flag.
+  local -a keys=() kinds=() srcs=() used=()
+  local rel kind entry path line reason n
+  for kind in 0 1; do
+    if [ "$kind" -eq 0 ]; then rel="$ALLOW_REL"; else rel="$ENT_REL"; fi
+    [ -f "$root/$rel" ] || continue
+    n=0
     while IFS= read -r entry || [ -n "$entry" ]; do
       n=$((n + 1))
       case "$entry" in ''|'#'*) continue ;; esac
@@ -66,36 +78,47 @@ check() {
       line="${entry#*|}"
       line="${line%|*}"
       if [ -z "$path" ] || [ -z "$line" ] || [ -z "$reason" ] || [ "$path" = "$entry" ] || [ "$line" = "$reason" ]; then
-        echo "$ALLOW_REL:$n: needs <path>|<line>|<reason>: $entry" >&2
+        echo "$rel:$n: needs <path>|<line>|<reason>: $entry" >&2
         status=1
         continue
       fi
+      if [ "$kind" -eq 1 ]; then
+        case "$reason" in
+          'shield:'*|'deny list:'*) ;;
+          *) echo "$rel:$n: reason must start with \"shield:\" or \"deny list:\": $entry" >&2
+             status=1
+             continue ;;
+        esac
+      fi
       keys+=("$path|$(trim "$line")")
+      kinds+=("$kind")
+      srcs+=("$rel")
       used+=(0)
-    done < "$allow"
-  fi
+    done < "$root/$rel"
+  done
 
   if [ "$rc" -eq 0 ]; then
-    local hit file rest text key i found
+    local hit file rest text key i found want where
     while IFS= read -r hit; do
       file="${hit%%:*}"
       rest="${hit#*:}"
       text="$(trim "${rest#*:}")"
+      want=0
+      where="$ALLOW_REL"
       if printf '%s' "$text" | grep -qiF -e "$ENTERPRISE"; then
-        echo "enterprise host, never allowed: $hit" >&2
-        status=1
-        continue
+        want=1
+        where="$ENT_REL (enterprise host, shield or deny list only)"
       fi
       key="$file|$text"
       found=0
       for i in "${!keys[@]}"; do
-        if [ "${keys[$i]}" = "$key" ]; then
+        if [ "${kinds[$i]}" -eq "$want" ] && [ "${keys[$i]}" = "$key" ]; then
           used[$i]=1
           found=1
         fi
       done
       if [ "$found" -eq 0 ]; then
-        echo "not in $ALLOW_REL: $hit" >&2
+        echo "not in $where: $hit" >&2
         status=1
       fi
     done <<< "$hits"
@@ -104,7 +127,7 @@ check() {
   local i
   for i in "${!keys[@]}"; do
     if [ "${used[$i]}" -eq 0 ]; then
-      echo "stale entry in $ALLOW_REL (matches no line): ${keys[$i]}" >&2
+      echo "stale entry in ${srcs[$i]} (matches no line): ${keys[$i]}" >&2
       status=1
     fi
   done
@@ -162,10 +185,28 @@ self_test() {
   git -C "$tmp/repo" add -A
   run_case "entry without reason" 1
 
-  printf 'src/a.ts|const u = "https://%s/api";|no reason is enough\n' "$ENTERPRISE" > "$tmp/repo/$ALLOW_REL"
+  printf 'src/a.ts|const u = "https://%s/api";|fixture provenance\n' "$ENTERPRISE" > "$tmp/repo/$ALLOW_REL"
   printf 'const u = "https://%s/api";\n' "$ENTERPRISE" > "$tmp/repo/src/a.ts"
   git -C "$tmp/repo" add -A
-  run_case "enterprise host even with entry" 1
+  run_case "enterprise host in the normal allowlist" 1
+
+  rm -f "$tmp/repo/$ALLOW_REL"
+  printf 'src/a.ts|const u = "https://%s/api";|fixture provenance\n' "$ENTERPRISE" > "$tmp/repo/$ENT_REL"
+  git -C "$tmp/repo" add -A
+  run_case "enterprise host with a reason that is no shield or deny list" 1
+
+  printf 'src/a.ts|const u = "https://%s/api";|shield: wallet extension vendor calls\n' "$ENTERPRISE" > "$tmp/repo/$ENT_REL"
+  git -C "$tmp/repo" add -A
+  run_case "enterprise host as a shield entry" 0
+
+  printf 'const u = "https://%s/api";\nconst v = "https://%s/other";\n' "$ENTERPRISE" "$ENTERPRISE" > "$tmp/repo/src/a.ts"
+  git -C "$tmp/repo" add -A
+  run_case "second enterprise line in a shielded file" 1
+
+  printf 'x\n' > "$tmp/repo/src/a.ts"
+  git -C "$tmp/repo" add -A
+  run_case "stale enterprise entry" 1
+  rm -f "$tmp/repo/$ENT_REL"
 
   rm -f "$tmp/repo/$ALLOW_REL"
   printf 'x\n' > "$tmp/repo/src/a.ts"
