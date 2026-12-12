@@ -1,0 +1,3 @@
+# Lines naming mempool.space that scripts/check-mempool-space.sh permits.
+# Format: <path>|<exact trimmed line>|<reason>.
+README.md|<!-- API documentation [is available here](https://mempool.space/docs/api/rest). -->|upstream mempool/electrs README API link, commented out

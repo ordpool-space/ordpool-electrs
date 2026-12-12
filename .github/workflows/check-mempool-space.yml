@@ -1,0 +1,20 @@
+on:
+  pull_request:
+  push:
+    branches:
+      - ordpool
+
+name: Check mempool-space host
+
+# Fails the build if a tracked file names the mempool-space host outside the explicit
+# allowlist in scripts/mempool-space-allowlist.txt. The script is the family's
+# canonical copy and is never edited here.
+# No path filter: the guard has to run on every commit to say anything.
+
+jobs:
+  check:
+    name: mempool-space host guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/check-mempool-space.sh --self-test && scripts/check-mempool-space.sh
